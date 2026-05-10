@@ -115,8 +115,9 @@ class Encoder(nn.Module):
         self.erb_conv1 = conv_layer(fstride=2)
         self.erb_conv2 = conv_layer(fstride=2)
         self.erb_conv3 = conv_layer(fstride=1)
+        self.df_conv0_ch = p.conv_ch
         self.df_conv0 = Conv2dNormAct(
-            2, p.conv_ch, kernel_size=p.conv_kernel_inp, bias=False, separable=True
+            2, self.df_conv0_ch, kernel_size=p.conv_kernel_inp, bias=False, separable=True
         )
         self.df_conv1 = conv_layer(fstride=2)
         self.erb_bins = p.nb_erb
@@ -128,7 +129,10 @@ class Encoder(nn.Module):
             )
         else:
             df_fc_emb = GroupedLinearEinsum(
-                p.conv_ch * p.nb_df // 2, self.emb_in_dim, groups=p.lin_groups
+                p.conv_ch * p.nb_df // 2,
+                self.emb_in_dim,
+                groups=p.lin_groups,
+                streaming_processing=p.streaming_processing,
             )
             self.df_fc_emb = nn.Sequential(df_fc_emb, nn.ReLU(inplace=True))
         if p.enc_concat:
@@ -157,14 +161,15 @@ class Encoder(nn.Module):
                 batch_first=True,
                 linear_groups=p.lin_groups,
                 linear_act_layer=partial(nn.ReLU, inplace=True),
+                streaming_processing=p.streaming_processing,
             )
         self.lsnr_fc = nn.Sequential(nn.Linear(self.emb_out_dim, 1), nn.Sigmoid())
         self.lsnr_scale = p.lsnr_max - p.lsnr_min
         self.lsnr_offset = p.lsnr_min
 
     def forward(
-        self, feat_erb: Tensor, feat_spec: Tensor
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        self, feat_erb: Tensor, feat_spec: Tensor, enc_hidden: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         # Encodes erb; erb should be in dB scale + normalized; Fe are number of erb bands.
         # erb: [B, 1, T, Fe]
         # spec: [B, 2, T, Fc]
@@ -179,9 +184,9 @@ class Encoder(nn.Module):
         cemb = self.df_fc_emb(cemb)  # [T, B, C * F/4]
         emb = e3.permute(0, 2, 3, 1).flatten(2)  # [B, T, C * F/4]
         emb = self.combine(emb, cemb)
-        emb, _ = self.emb_gru(emb)  # [B, T, -1]
+        emb, enc_hidden = self.emb_gru(emb, enc_hidden)  # [B, T, -1]
         lsnr = self.lsnr_fc(emb) * self.lsnr_scale + self.lsnr_offset
-        return e0, e1, e2, e3, emb, c0, lsnr
+        return e0, e1, e2, e3, emb, c0, lsnr, enc_hidden
 
 
 class ErbDecoder(nn.Module):
@@ -220,6 +225,7 @@ class ErbDecoder(nn.Module):
                 gru_skip_op=nn.Identity,
                 linear_groups=p.lin_groups,
                 linear_act_layer=partial(nn.ReLU, inplace=True),
+                streaming_processing=p.streaming_processing,
             )
             self.fc_emb = nn.Identity()
         tconv_layer = partial(
@@ -245,17 +251,19 @@ class ErbDecoder(nn.Module):
             p.conv_ch, 1, kernel_size=p.conv_kernel, activation_layer=nn.Sigmoid
         )
 
-    def forward(self, emb, e3, e2, e1, e0) -> Tensor:
+    def forward(
+        self, emb: Tensor, e3: Tensor, e2: Tensor, e1: Tensor, e0: Tensor, erb_dec_hidden: Tensor
+    ) -> Tuple[Tensor, Tensor]:
         # Estimates erb mask
         b, _, t, f8 = e3.shape
-        emb, _ = self.emb_gru(emb)
+        emb, erb_dec_hidden = self.emb_gru(emb, erb_dec_hidden)
         emb = self.fc_emb(emb)
         emb = emb.view(b, t, f8, -1).permute(0, 3, 1, 2)  # [B, C*8, T, F/8]
         e3 = self.convt3(self.conv3p(e3) + emb)  # [B, C*4, T, F/4]
         e2 = self.convt2(self.conv2p(e2) + e3)  # [B, C*2, T, F/2]
         e1 = self.convt1(self.conv1p(e1) + e2)  # [B, C, T, F]
         m = self.conv0_out(self.conv0p(e0) + e1)  # [B, 1, T, F]
-        return m
+        return m, erb_dec_hidden
 
 
 class DfOutputReshapeOld(nn.Module):
@@ -332,6 +340,7 @@ class DfDecoder(nn.Module):
                 batch_first=True,
                 gru_skip_op=nn.Identity,
                 linear_act_layer=partial(nn.ReLU, inplace=True),
+                streaming_processing=p.streaming_processing,
             )
         p.df_gru_skip = p.df_gru_skip.lower()
         assert p.df_gru_skip in ("none", "identity", "groupedlinear")
@@ -343,7 +352,10 @@ class DfDecoder(nn.Module):
             self.df_skip = nn.Identity()
         elif p.df_gru_skip == "groupedlinear":
             self.df_skip = GroupedLinearEinsum(
-                p.emb_hidden_dim, p.df_hidden_dim, groups=p.lin_groups
+                p.emb_hidden_dim,
+                p.df_hidden_dim,
+                groups=p.lin_groups,
+                streaming_processing=p.streaming_processing,
             )
         else:
             raise NotImplementedError()
@@ -353,22 +365,29 @@ class DfDecoder(nn.Module):
         if p.df_output_layer == "linear":
             df_out = nn.Linear(self.df_n_hidden, out_dim)
         elif p.df_output_layer == "groupedlinear":
-            df_out = GroupedLinearEinsum(self.df_n_hidden, out_dim, groups=p.lin_groups)
+            df_out = GroupedLinearEinsum(
+                self.df_n_hidden,
+                out_dim,
+                groups=p.lin_groups,
+                streaming_processing=p.streaming_processing,
+            )
         else:
             raise NotImplementedError
         self.df_out = nn.Sequential(df_out, nn.Tanh())
         self.df_fc_a = nn.Sequential(nn.Linear(self.df_n_hidden, 1), nn.Sigmoid())
 
-    def forward(self, emb: Tensor, c0: Tensor) -> Tuple[Tensor, Tensor]:
+    def forward(
+        self, emb: Tensor, c0: Tensor, df_dec_hidden: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor]:
         b, t, _ = emb.shape
-        c, _ = self.df_gru(emb)  # [B, T, H], H: df_n_hidden
+        c, df_dec_hidden = self.df_gru(emb, df_dec_hidden)  # [B, T, H], H: df_n_hidden
         if self.df_skip is not None:
             c += self.df_skip(emb)
         c0 = self.df_convp(c0).permute(0, 2, 3, 1)  # [B, T, F, O*2], channels_last
         alpha = self.df_fc_a(c)  # [B, T, 1]
         c = self.df_out(c)  # [B, T, F*O*2], O: df_order
         c = c.view(b, t, self.df_bins, self.df_out_ch) + c0  # [B, T, F, O*2]
-        return c, alpha
+        return c, alpha, df_dec_hidden
 
 
 class DfDecoderLinear(nn.Module):
@@ -405,15 +424,17 @@ class DfDecoderLinear(nn.Module):
         )
         self.df_fc_a = nn.Sequential(nn.Linear(self.df_n_hidden, 1), nn.Sigmoid())
 
-    def forward(self, emb: Tensor, c0: Tensor) -> Tuple[Tensor, Tensor]:
+    def forward(
+        self, emb: Tensor, c0: Tensor, df_dec_hidden: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor]:
         b, t, _ = emb.shape
-        c, _ = self.df_gru(emb)  # [B, T, H], H: df_n_hidden
+        c, df_dec_hidden = self.df_gru(emb, df_dec_hidden)  # [B, T, H], H: df_n_hidden
         c0 = self.df_convp(c0).transpose(1, 2)  # [B, T, O*2, F], channels_last
         alpha = self.df_fc_a(c)  # [B, T, 1]
         c = self.df_fc_out(c)  # [B, T, F*O*2], O: df_order
         c = c.view(b, t, self.df_order * 2, self.df_bins)  # [B, T, O*2, F]
         c = c.add(c0).view(b, t, self.df_order, 2, self.df_bins).transpose(3, 4)  # [B, T, O, F, 2]
-        return c, alpha
+        return c, alpha, df_dec_hidden
 
 
 class DfNet(nn.Module):
@@ -483,16 +504,27 @@ class DfNet(nn.Module):
         spec: Tensor,
         feat_erb: Tensor,
         feat_spec: Tensor,  # Not used, take spec modified by mask instead
+        intermediate_features=False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         feat_spec = feat_spec.squeeze(1).permute(0, 3, 1, 2)
 
         feat_erb = self.pad(feat_erb)
         feat_spec = self.pad(feat_spec)
-        e0, e1, e2, e3, emb, c0, lsnr = self.enc(feat_erb, feat_spec)
-        m = self.erb_dec(emb, e3, e2, e1, e0)
+        e0, e1, e2, e3, emb, c0, lsnr, enc_hidden = self.enc(
+            feat_erb,
+            feat_spec,
+            None,
+        )
+
+        # If used as a loss function, return only the encoder's
+        # features for model_as_loss.
+        if intermediate_features:
+            return [emb]
+
+        m, dec_hidden = self.erb_dec(emb, e3, e2, e1, e0, None)
 
         spec = self.mask(spec, m)
-        df_coefs, df_alpha = self.df_dec(emb, c0)
+        df_coefs, df_alpha, df_dec_hidden = self.df_dec(emb, c0, None)
         df_coefs = self.df_out_transform(df_coefs)
 
         if self.run_df:

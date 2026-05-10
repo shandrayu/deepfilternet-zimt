@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import warnings
 from collections import defaultdict
@@ -10,8 +11,15 @@ import torch
 from loguru import logger
 from torch.types import Number
 
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+
 from df.modules import GroupedLinearEinsum
-from df.utils import get_branch_name, get_commit_hash, get_device, get_host
+from df.df_utils import get_branch_name, get_commit_hash, get_device, get_host
+from df.modules import GroupedLinearEinsum
 
 _logger_initialized = False
 WARN_ONCE_NO = logger.level("WARNING").no + 1
@@ -148,6 +156,141 @@ def log_metrics(prefix: str, metrics: Dict[str, Number], level="INFO"):
         logger.log(level, prefix + msg)
     if len(loss_msg) > 0:
         logger.log(level, prefix + loss_msg)
+
+    # WandB logging
+    if WANDB_AVAILABLE and wandb.run is not None:
+        # Check if WandB is enabled via builtins flag set in train.py
+        import builtins
+        if getattr(builtins, 'WANDB_ENABLED', False):
+            # Match epoch summary: "[5] [train]", "[5] [valid]", "[5] [test]"
+            epoch_match = re.match(r'\[(\d+)\]\s*\[([a-zA-Z]+)\]\s*$', prefix)
+            # Match per-batch log: "[5] [  42/1000]" (rjust may add leading spaces)
+            step_match = re.match(r'\[(\d+)\]\s*\[\s*(\d+)/\d+\]', prefix)
+
+            if epoch_match:
+                epoch = int(epoch_match.group(1))
+                split = epoch_match.group(2)
+                # Build wandb metrics dict with split prefix
+                wandb_metrics = {f"{split}/{k}": v for k, v in metrics.items()}
+                wandb_metrics["epoch"] = epoch
+                wandb.log(wandb_metrics)
+            elif step_match:
+                epoch = int(step_match.group(1))
+                step = int(step_match.group(2))
+                # Per-batch metrics under "batch/" namespace
+                wandb_metrics = {f"batch/{k}": v for k, v in metrics.items()}
+                wandb_metrics["epoch"] = epoch
+                wandb_metrics["batch_step"] = step
+                wandb.log(wandb_metrics)
+
+
+def log_audio_samples_to_wandb(
+    epoch: int,
+    clean_audio: torch.Tensor,
+    noisy_audio: torch.Tensor,
+    enhanced_audio: torch.Tensor,
+    sample_rate: int = 32000,
+    n_samples: int = 5,
+    fft_size: int = 640,
+    hop_size: int = 320,
+):
+    """Log audio samples and spectrograms to WandB (like diff_zimt style).
+
+    Args:
+        epoch: Current epoch number
+        clean_audio: Clean audio tensor [batch, time]
+        noisy_audio: Noisy audio tensor [batch, time]
+        enhanced_audio: Enhanced audio tensor [batch, time]
+        sample_rate: Audio sample rate
+        n_samples: Number of samples to log
+        fft_size: FFT size for spectrogram
+        hop_size: Hop size for spectrogram
+    """
+    if not WANDB_AVAILABLE or wandb.run is None:
+        return
+
+    import builtins
+    if not getattr(builtins, 'WANDB_ENABLED', False):
+        return
+
+    # Only log every 10 epochs to avoid cluttering WandB
+    log_audio_every_n_epochs = 10
+    if (epoch + 1) % log_audio_every_n_epochs != 0:
+        return
+
+    n_samples = min(n_samples, clean_audio.shape[0])
+
+    try:
+        log_dict = {}
+
+        for i in range(n_samples):
+            sample_id = f"sample_{i}"
+
+            # Get audio tensors and convert to numpy
+            clean = clean_audio[i].detach().cpu().numpy()
+            noisy = noisy_audio[i].detach().cpu().numpy()
+            enhanced = enhanced_audio[i].detach().cpu().numpy()
+
+            # Log audio files
+            log_dict[f'audio/{sample_id}/clean'] = wandb.Audio(
+                clean, sample_rate=sample_rate, caption=f"Clean audio"
+            )
+            log_dict[f'audio/{sample_id}/noisy'] = wandb.Audio(
+                noisy, sample_rate=sample_rate, caption=f"Noisy audio"
+            )
+            log_dict[f'audio/{sample_id}/enhanced'] = wandb.Audio(
+                enhanced, sample_rate=sample_rate, caption=f"Enhanced (epoch {epoch})"
+            )
+
+            # Compute spectrograms using torch.stft
+            clean_tensor = torch.from_numpy(clean)
+            noisy_tensor = torch.from_numpy(noisy)
+            enhanced_tensor = torch.from_numpy(enhanced)
+
+            window = torch.hann_window(fft_size)
+
+            def compute_spectrogram_db(audio_tensor):
+                """Compute magnitude spectrogram in dB scale."""
+                stft = torch.stft(
+                    audio_tensor,
+                    n_fft=fft_size,
+                    hop_length=hop_size,
+                    window=window,
+                    return_complex=True,
+                )
+                mag = torch.abs(stft)
+                # Convert to dB scale
+                mag_db = 20 * torch.log10(mag + 1e-8)
+                return mag_db.numpy()
+
+            def normalize_to_uint8(db_array):
+                """Normalize dB spectrogram to uint8 for visualization."""
+                db_clipped = np.clip(db_array, -80, 0)
+                normalized = (db_clipped + 80) / 80
+                return (normalized * 255).astype(np.uint8)
+
+            clean_spec = normalize_to_uint8(compute_spectrogram_db(clean_tensor))
+            noisy_spec = normalize_to_uint8(compute_spectrogram_db(noisy_tensor))
+            enhanced_spec = normalize_to_uint8(compute_spectrogram_db(enhanced_tensor))
+
+            # Log spectrograms
+            log_dict[f'spectrogram/{sample_id}/clean'] = wandb.Image(
+                clean_spec, caption=f"Clean spectrogram"
+            )
+            log_dict[f'spectrogram/{sample_id}/noisy'] = wandb.Image(
+                noisy_spec, caption=f"Noisy spectrogram"
+            )
+            log_dict[f'spectrogram/{sample_id}/enhanced'] = wandb.Image(
+                enhanced_spec, caption=f"Enhanced spectrogram (epoch {epoch})"
+            )
+
+        # Log all samples
+        log_dict['epoch'] = epoch
+        wandb.log(log_dict)
+        logger.info(f"Logged {n_samples} audio samples and spectrograms to WandB at epoch {epoch}")
+
+    except Exception as e:
+        logger.warning(f"Failed to log audio samples to WandB: {e}")
 
 
 class DuplicateFilter:

@@ -29,6 +29,8 @@ class DfParams:
         self.lsnr_min: int = config("LSNR_MIN", -15, int, section="DF")
         # Minimum number of frequency bins per ERB band
         self.min_nb_freqs = config("MIN_NB_ERB_FREQS", 2, int, section="DF")
+        # Are we converting the model to ONNX? If yes, streaming_processing should be True
+        self.streaming_processing: bool = config("STREAMING_PROCESSING", False, bool, section="DF")
         # Deep Filtering order
         self.df_order: int = config("DF_ORDER", cast=int, default=5, section="DF")
         # Deep Filtering look-ahead

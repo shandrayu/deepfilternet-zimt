@@ -7,11 +7,14 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from df.config import Csv, config
+from df.df_utils import angle, as_complex, get_device
 from df.io import resample
 from df.model import ModelParams
 from df.modules import LocalSnrTarget, Mask, erb_fb
 from df.stoi import stoi
-from df.utils import angle, as_complex, get_device
+from df.nomad_loss import get_nomad_loss_from_config
+from df.metric_discriminator import compute_disc_features
+from df.zimtohrli_loss import get_zimtohrli_loss_from_config
 from libdf import DF
 
 
@@ -405,6 +408,46 @@ class SegSdrLoss(nn.Module):
         return -loss * self.factor
 
 
+class ModelAsLoss(nn.Module):
+    def __init__(self, factor: float = 1):
+        """
+        Initialization of the model-as-loss class, which initializes the loss factor
+        and the criterion for the loss function.
+
+        Parameters:
+            factor:     Float - weight factor for the model-as-loss
+
+        """
+
+        super().__init__()
+        self.factor = factor
+        self.model_as_loss_criterion = nn.MSELoss()
+
+    def forward(self, inputs: List[Tensor], targets: List[Tensor]) -> Tensor:
+        """
+        Running model as loss, which uses the frozen encoder to find deep
+        feature losses for finetuning the decoder.
+
+        Parameters:
+            inputs:     List[Tensor] - list of encoder's intermediate features on enhanced_audio
+            targets:    List[Tensor] - list of encoder's intermediate features on clean_audio
+
+        Returns:
+            output:   Tensor - Total model-as-loss value
+        """
+
+        feature_loss = 0.0
+        for ind_intermediate_feature in range(len(inputs)):
+            enhanced_feature = inputs[ind_intermediate_feature]
+            clean_feature = targets[ind_intermediate_feature]
+            feature_loss += self.model_as_loss_criterion(enhanced_feature, clean_feature)
+        feature_loss = feature_loss / (1.0 * len(inputs))
+
+        output = feature_loss * self.factor
+
+        return output
+
+
 class LocalSnrLoss(nn.Module):
     def __init__(self, factor: float = 1):
         super().__init__()
@@ -669,7 +712,13 @@ class Loss(nn.Module):
         self.fft_size = p.fft_size
         self.nb_df = p.nb_df
         self.store_losses = False
+        self.store_component_losses = False  # Lightweight: store individual losses without STOI/SDR
         self.summaries: Dict[str, List[Tensor]] = self.reset_summaries()
+
+        # Model As Loss
+        self.model_as_loss_factor = config("factor", 0, float, section="model_as_loss")  # e.g. 1
+        if self.model_as_loss_factor > 0.0:
+            self.model_as_loss_function = ModelAsLoss(self.model_as_loss_factor)
         # Mask Loss
         self.ml_f = config("factor", 0, float, section="MaskLoss")  # e.g. 1
         self.ml_mask = config("mask", "iam", str, section="MaskLoss")  # e.g. 1
@@ -746,6 +795,23 @@ class Loss(nn.Module):
                 model=self.asrl_m,
             )
 
+        # Zimtohrli perceptual loss
+        self.zimtohrli_loss = get_zimtohrli_loss_from_config(config)
+
+        # Use fast Zimtohrli (pyohrli) during validation instead of slow DifferentiableZimtohrli
+        self.use_fast_zimtohrli_validation = config(
+            "use_fast_validation", True, bool, section="zimtohrliloss"
+        )
+
+        # NOMAD perceptual loss
+        self.nomad_loss = get_nomad_loss_from_config(config)
+
+        # MetricGAN loss (discriminator-based PESQ proxy)
+        self.metricgan_factor = config("factor", 0.0, float, section="metricgan")
+        self.metricgan_discriminator = None  # Set externally from train.py
+        self.metricgan_enabled = False  # Set to True after discriminator warmup
+        self.metricgan_sub_batch_size = config("disc_sub_batch_size", 0, int, section="metricgan")
+
     def forward(
         self,
         clean: Tensor,
@@ -754,6 +820,8 @@ class Loss(nn.Module):
         mask: Tensor,
         lsnr: Tensor,
         snrs: Tensor,
+        enhanced_all_features: Optional[List[Tensor]] = None,
+        clean_all_features: Optional[List[Tensor]] = None,
         max_freq: Optional[Tensor] = None,
     ):
         """Computes all losses.
@@ -765,6 +833,8 @@ class Loss(nn.Module):
             mask (Tensor): Mask (real-valued) estimate of shape [B, C, T, E], E: Number of ERB bins.
             lsnr (Tensor): Local SNR estimates of shape [B, T, 1].
             snrs (Tensor): Input SNRs of the noisy mixture of shape [B].
+            enhanced_all_features (List[Tensor]): target intermediate features list for Model as Loss.
+            clean_all_features (List[Tensor]): clean intermediate features list for Model as Loss.
         """
         enhanced_td = None
         clean_td = None
@@ -774,7 +844,9 @@ class Loss(nn.Module):
                 enhanced_td = self.istft(enhanced)
                 clean_td = self.istft(clean)
 
-        ml, sl, mrsl, cal, sdrl, asrl, lsnrl = [torch.zeros((), device=clean.device)] * 7
+        ml, sl, mrsl, cal, sdrl, asrl, lsnrl, model_as_loss_output, zimtl, nomdl, mganl = [
+            torch.zeros((), device=clean.device)
+        ] * 11
         if self.ml_f != 0 and self.ml is not None:
             ml = self.ml(input=mask, clean=clean, noisy=noisy)
         if self.sl_f != 0 and self.sl is not None:
@@ -787,6 +859,51 @@ class Loss(nn.Module):
             lsnrl = self.lsnrl(input=lsnr, target_lsnr=lsnr_gt)
         if self.sdrl_f != 0:
             sdrl = self.sdrl(enhanced_td, clean_td)
+        if self.model_as_loss_factor != 0 and clean_all_features != None:
+            model_as_loss_output = self.model_as_loss_function(
+                enhanced_all_features, clean_all_features
+            )
+        # Zimtohrli perceptual loss
+        # During validation, use FastZimtohrliMetric (pyohrli) in train.py instead
+        is_validation = self.store_losses
+        use_fast_zimtohrli = is_validation and self.use_fast_zimtohrli_validation
+        if self.zimtohrli_loss is not None and not use_fast_zimtohrli:
+            if enhanced_td is None:
+                enhanced_td = self.istft(enhanced)
+                clean_td = self.istft(clean)
+            zimtl = self.zimtohrli_loss(enhanced_td, clean_td)
+        # NOMAD perceptual loss
+        if self.nomad_loss is not None:
+            if enhanced_td is None:
+                enhanced_td = self.istft(enhanced)
+                clean_td = self.istft(clean)
+            nomdl = self.nomad_loss(enhanced_td, clean_td)
+        # MetricGAN loss: push discriminator's predicted PESQ toward 1 (perfect)
+        # Discriminator weights are frozen but gradients flow through the generator
+        # via the spectrogram computation from enhanced_td.
+        if self.metricgan_factor > 0 and self.metricgan_discriminator is not None and self.metricgan_enabled:
+            if enhanced_td is None:
+                enhanced_td = self.istft(enhanced)
+                clean_td = self.istft(clean)
+            disc_input = compute_disc_features(enhanced_td.squeeze(1), clean_td.squeeze(1), source_sr=self.sr)
+            sb = self.metricgan_sub_batch_size
+            if sb > 0 and sb < disc_input.shape[0]:
+                # Sub-batch with gradient checkpointing to avoid OOM with D4/KAN.
+                # Checkpointing frees forward intermediates and recomputes during backward,
+                # so peak memory is O(1 sub-batch) instead of O(all sub-batches).
+                from torch.utils.checkpoint import checkpoint
+                scores = []
+                for i in range(0, disc_input.shape[0], sb):
+                    pred = checkpoint(
+                        self.metricgan_discriminator, disc_input[i:i+sb],
+                        use_reentrant=False,
+                    )
+                    scores.append(pred)
+                predicted_score = torch.cat(scores, dim=0)
+            else:
+                predicted_score = self.metricgan_discriminator(disc_input)
+            target_score = torch.ones_like(predicted_score)
+            mganl = self.metricgan_factor * F.mse_loss(predicted_score, target_score)
         if self.store_losses and enhanced_td is not None:
             assert clean_td is not None
             self.store_summaries(
@@ -799,9 +916,35 @@ class Loss(nn.Module):
                 sdrl,
                 asrl,
                 lsnrl,
+                model_as_loss_output,
                 cal,
+                zimtl,
+                nomdl,
+                mganl,
             )
-        return ml + sl + mrsl + sdrl + asrl + lsnrl + cal
+        elif self.store_component_losses:
+            # Lightweight path: store individual loss scalars without ISTFT/STOI/SDR overhead
+            if ml != 0:
+                self.summaries["MaskLoss"].append(ml.detach())
+            if sl != 0:
+                self.summaries["SpectralLoss"].append(sl.detach())
+            if mrsl != 0:
+                self.summaries["MultiResSpecLoss"].append(mrsl.detach())
+            if sdrl != 0:
+                self.summaries["SdrLoss"].append(sdrl.detach())
+            if asrl != 0:
+                self.summaries["ASRLoss"].append(asrl.detach())
+            if lsnrl != 0:
+                self.summaries["LocalSnrLoss"].append(lsnrl.detach())
+            if model_as_loss_output != 0:
+                self.summaries["ModelAsLoss"].append(model_as_loss_output.detach())
+            if zimtl != 0:
+                self.summaries["ZimtohrliLoss"].append(zimtl.detach())
+            if nomdl != 0:
+                self.summaries["NomadLoss"].append(nomdl.detach())
+            if mganl != 0:
+                self.summaries["MetricGANLoss"].append(mganl.detach())
+        return ml + sl + mrsl + sdrl + asrl + lsnrl + model_as_loss_output + cal + zimtl + nomdl + mganl
 
     def reset_summaries(self):
         self.summaries = defaultdict(list)
@@ -824,7 +967,11 @@ class Loss(nn.Module):
         sdrl: Tensor,
         asrl: Tensor,
         lsnrl: Tensor,
+        model_as_loss_output: Tensor,
         cal: Tensor,
+        zimtl: Tensor,
+        nomdl: Tensor,
+        mganl: Tensor = torch.zeros(()),
     ):
         if ml != 0:
             self.summaries["MaskLoss"].append(ml.detach())
@@ -840,6 +987,14 @@ class Loss(nn.Module):
             self.summaries["ASRLoss"].append(asrl.detach())
         if lsnrl != 0:
             self.summaries["LocalSnrLoss"].append(lsnrl.detach())
+        if model_as_loss_output != 0:
+            self.summaries["ModelAsLoss"].append(model_as_loss_output.detach())
+        if zimtl != 0:
+            self.summaries["ZimtohrliLoss"].append(zimtl.detach())
+        if nomdl != 0:
+            self.summaries["NomadLoss"].append(nomdl.detach())
+        if mganl != 0:
+            self.summaries["MetricGANLoss"].append(mganl.detach())
         sdr = SiSdr()
         enh_td = enh_td.squeeze(1).detach()
         clean_td = clean_td.squeeze(1).detach()

@@ -1,6 +1,8 @@
 import os
 from typing import Any, Dict, Optional, Tuple, Union
 
+import numpy as np
+import soundfile as sf
 import torch
 import torchaudio as ta
 from loguru import logger
@@ -18,8 +20,8 @@ except ImportError:
     TA_RESAMPLE_SINC = "sinc_interpolation"
     TA_RESAMPLE_KAISER = "kaiser_window"
 
+from df.df_utils import download_file, get_cache_dir, get_git_root
 from df.logger import warn_once
-from df.utils import download_file, get_cache_dir, get_git_root
 
 
 def load_audio(
@@ -81,7 +83,23 @@ def save_audio(
         audio = (audio * (1 << 15)).to(torch.int16)
     if dtype == torch.float32 and audio.dtype != torch.float32:
         audio = audio.to(torch.float32) / (1 << 15)
-    ta.save(outpath, audio, sr)
+
+    # Convert audio data to numpy array for soundfile compatibility
+    audio_np = audio.cpu().numpy()
+    audio_np = np.transpose(audio_np)
+
+    # define subtype based on requested type
+    if dtype == torch.int16:
+        subtype = "PCM_16"
+    else:
+        subtype = "FLOAT"
+
+    sf.write(
+        file=outpath,
+        data=audio_np,
+        samplerate=sr,
+        subtype=subtype,
+    )
 
 
 try:

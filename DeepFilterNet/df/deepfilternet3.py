@@ -7,6 +7,7 @@ from torch import Tensor, nn
 
 import df.multiframe as MF
 from df.config import Csv, DfParams, config
+from df.df_utils import as_complex
 from df.modules import (
     Conv2dNormAct,
     ConvTranspose2dNormAct,
@@ -16,7 +17,6 @@ from df.modules import (
     erb_fb,
     get_device,
 )
-from df.utils import as_complex
 from libdf import DF
 
 PI = 3.1415926535897932384626433

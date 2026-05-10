@@ -8,14 +8,28 @@ import torch
 from loguru import logger
 from torch import nn
 
+import wandb
+
 from df.config import Csv, config
+from df.df_utils import check_finite_module
 from df.model import init_model
-from df.utils import check_finite_module
 from libdf import DF
 
 
 def get_epoch(cp) -> int:
     return int(os.path.basename(cp).split(".")[0].split("_")[-1])
+
+
+def remove_module_from_state_dict(state_dict):
+    """Removes module from the key of the state dict."""
+    state_dict_out = dict()
+    pattern = re.compile("module.")
+    for k, v in state_dict.items():
+        if re.search("module", k):
+            state_dict_out[re.sub(pattern, "", k)] = v
+        else:
+            state_dict_out[k] = state_dict[k]
+    return state_dict_out
 
 
 def load_model(
@@ -27,6 +41,7 @@ def load_model(
     extension: str = "ckpt",
     epoch: Union[str, int, None] = "latest",
 ) -> Tuple[nn.Module, int]:
+
     if mask_only and train_df_only:
         raise ValueError("Only one of `mask_only` `train_df_only` can be enabled")
     model = init_model(df_state, run_df=mask_only is False, train_mask=train_df_only is False)
@@ -74,7 +89,8 @@ def read_cp(
         epoch = get_epoch(latest)
     if log:
         logger.info("Found checkpoint {} with epoch {}".format(latest, epoch))
-    latest = torch.load(latest, map_location="cpu")
+    latest = torch.load(latest, map_location="cpu", weights_only=False)
+    latest = remove_module_from_state_dict(latest)
     latest = {k.replace("clc", "df"): v for k, v in latest.items()}
     if blacklist:
         reg = re.compile("".join(f"({b})|" for b in blacklist)[:-1])
@@ -113,9 +129,29 @@ def write_cp(
     metric: Optional[float] = None,
     cmp="min",
 ):
+    """
+    This function is saving the checkpoints.
+    It's checking whether in current epoch the metric was improved.
+    If yes it saves the checkpoint with the extension .ckpt.best
+    And then it saves the checkpoint regardless of the metric with
+    the extension .ckpt. This is done to enable the training to continue
+    from the last checkpoint.
+    It stores the last best epoch and metrics value in .best file
+    within the checkpoint directory.
+    Args:
+        obj:
+        name (str): File name without extension.
+        dirname (path): Directory to save the checkpoints to.
+        epoch (int): Current epoch.
+        extension (int): File extension, "ckpt"
+        metric (float): Current epoch metric.
+        cmp (int): Comparisson method.
+    """
     check_finite_module(obj)
     n_keep = config("n_checkpoint_history", default=3, cast=int, section="train")
-    n_keep_best = config("n_best_checkpoint_history", default=5, cast=int, section="train")
+    n_keep_best = config("n_best_checkpoint_history", default=50, cast=int, section="train")
+    wandb_log_checkpoints = config("wandb_log_checkpoints", default=True, cast=bool, section="train")
+    is_best = False
     if metric is not None:
         assert cmp in ("min", "max")
         metric = float(metric)  # Make sure it is not an integer
@@ -127,14 +163,33 @@ def write_cp(
                 prev_best = float("inf" if cmp == "min" else "-inf")
             else:
                 prev_best = float(lines[-1].strip().split(" ")[1])
-            cmp = "__lt__" if cmp == "min" else "__gt__"
-            if getattr(metric, cmp)(prev_best):
+            cmp_method = "__lt__" if cmp == "min" else "__gt__"
+            if getattr(metric, cmp_method)(prev_best):
+                is_best = True
                 logger.info(f"Saving new best checkpoint at epoch {epoch} with metric: {metric}")
                 prev_best_f.seek(0, os.SEEK_END)
                 np.savetxt(prev_best_f, np.array([[float(epoch), metric]]))
                 cp_name = os.path.join(dirname, f"{name}_{epoch}.{extension}.best")
                 torch.save(obj.state_dict(), cp_name)
                 cleanup(name, dirname, extension + ".best", nkeep=n_keep_best)
+
+                if wandb_log_checkpoints and wandb.run is not None and name == "model":
+                    try:
+                        artifact = wandb.Artifact(
+                            name=f"{wandb.run.name}-checkpoint",
+                            type="model",
+                            metadata={
+                                "epoch": epoch,
+                                "metric": metric,
+                                "is_best": True,
+                            }
+                        )
+                        artifact.add_file(cp_name)
+                        wandb.log_artifact(artifact, aliases=["best", f"epoch-{epoch}"])
+                        logger.info(f"Logged best checkpoint to WandB: epoch {epoch}, metric {metric:.6f}")
+                    except Exception as e:
+                        logger.warning(f"Failed to log checkpoint to WandB: {e}")
+
     cp_name = os.path.join(dirname, f"{name}_{epoch}.{extension}")
     logger.info(f"Writing checkpoint {cp_name} with epoch {epoch}")
     torch.save(obj.state_dict(), cp_name)

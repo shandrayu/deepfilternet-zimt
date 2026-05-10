@@ -10,8 +10,8 @@ from torch.nn import init
 from torch.nn.parameter import Parameter
 from typing_extensions import Final
 
+from df.df_utils import as_complex, as_real, get_device, get_norm_alpha
 from df.model import ModelParams
-from df.utils import as_complex, as_real, get_device, get_norm_alpha
 from libdf import unit_norm_init
 
 
@@ -674,18 +674,24 @@ class SqueezedGRU(nn.Module):
         batch_first: bool = True,
         gru_skip_op: Optional[Callable[..., torch.nn.Module]] = None,
         linear_act_layer: Callable[..., torch.nn.Module] = nn.Identity,
+        streaming_processing: bool = False,
     ):
         super().__init__()
         self.input_size = input_size
         self.hidden_size = hidden_size
+        self.streaming_processing = streaming_processing
         self.linear_in = nn.Sequential(
-            GroupedLinearEinsum(input_size, hidden_size, linear_groups), linear_act_layer()
+            GroupedLinearEinsum(input_size, hidden_size, linear_groups, self.streaming_processing),
+            linear_act_layer(),
         )
         self.gru = nn.GRU(hidden_size, hidden_size, num_layers=num_layers, batch_first=batch_first)
         self.gru_skip = gru_skip_op() if gru_skip_op is not None else None
         if output_size is not None:
             self.linear_out = nn.Sequential(
-                GroupedLinearEinsum(hidden_size, output_size, linear_groups), linear_act_layer()
+                GroupedLinearEinsum(
+                    hidden_size, output_size, linear_groups, self.streaming_processing
+                ),
+                linear_act_layer(),
             )
         else:
             self.linear_out = nn.Identity()
@@ -713,18 +719,24 @@ class SqueezedGRU_S(nn.Module):
         batch_first: bool = True,
         gru_skip_op: Optional[Callable[..., torch.nn.Module]] = None,
         linear_act_layer: Callable[..., torch.nn.Module] = nn.Identity,
+        streaming_processing: bool = False,
     ):
         super().__init__()
         self.input_size = input_size
         self.hidden_size = hidden_size
+        self.streaming_processing = streaming_processing
         self.linear_in = nn.Sequential(
-            GroupedLinearEinsum(input_size, hidden_size, linear_groups), linear_act_layer()
+            GroupedLinearEinsum(input_size, hidden_size, linear_groups, self.streaming_processing),
+            linear_act_layer(),
         )
         self.gru = nn.GRU(hidden_size, hidden_size, num_layers=num_layers, batch_first=batch_first)
         self.gru_skip = gru_skip_op() if gru_skip_op is not None else None
         if output_size is not None:
             self.linear_out = nn.Sequential(
-                GroupedLinearEinsum(hidden_size, output_size, linear_groups), linear_act_layer()
+                GroupedLinearEinsum(
+                    hidden_size, output_size, linear_groups, self.streaming_processing
+                ),
+                linear_act_layer(),
             )
         else:
             self.linear_out = nn.Identity()
@@ -742,8 +754,11 @@ class GroupedLinearEinsum(nn.Module):
     input_size: Final[int]
     hidden_size: Final[int]
     groups: Final[int]
+    streaming_processing: Final[bool]
 
-    def __init__(self, input_size: int, hidden_size: int, groups: int = 1):
+    def __init__(
+        self, input_size: int, hidden_size: int, groups: int = 1, streaming_processing: bool = False
+    ):
         super().__init__()
         # self.weight: Tensor
         self.input_size = input_size
@@ -758,6 +773,7 @@ class GroupedLinearEinsum(nn.Module):
                 torch.zeros(groups, input_size // groups, hidden_size // groups), requires_grad=True
             ),
         )
+        self.streaming_processing = streaming_processing
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -766,13 +782,27 @@ class GroupedLinearEinsum(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         # x: [..., I]
         b, t, _ = x.shape
-        # new_shape = list(x.shape)[:-1] + [self.groups, self.ws]
         new_shape = (b, t, self.groups, self.ws)
         x = x.view(new_shape)
-        # The better way, but not supported by torchscript
-        # x = x.unflatten(-1, (self.groups, self.ws))  # [..., G, I/G]
-        x = torch.einsum("btgi,gih->btgh", x, self.weight)  # [..., G, H/G]
-        x = x.flatten(2, 3)  # [B, T, H]
+        if self.streaming_processing:
+            b, t, g, i = x.shape
+            g_w, i_w, h = self.weight.shape
+            assert g == self.groups and g == g_w and i == i_w
+
+            # BMM stands for batch matrix multiplication
+            x_bmm = x.reshape(b * t * g, i).unsqueeze(1)
+            weight_bmm = self.weight.repeat(b * t, 1, 1, 1)
+            weight_bmm = weight_bmm.reshape(b * t * g, i, h)
+            result_bmm = torch.bmm(x_bmm, weight_bmm).squeeze(1)
+            result_bmm = result_bmm.reshape(b, t, g, h)
+
+            x = result_bmm.flatten(2, 3)  # [B, T, H]
+        else:
+            # The better way, but not supported by torchscript
+            # x = x.unflatten(-1, (self.groups, self.ws))  # [..., G, I/G]
+            x = torch.einsum("btgi,gih->btgh", x, self.weight)  # [..., G, H/G]
+            x = x.flatten(2, 3)  # [B, T, H]
+
         return x
 
     def __repr__(self):
