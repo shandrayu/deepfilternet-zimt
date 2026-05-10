@@ -12,8 +12,8 @@ from df.io import resample
 from df.model import ModelParams
 from df.modules import LocalSnrTarget, Mask, erb_fb
 from df.stoi import stoi
-from df.nomad_loss import get_nomad_loss_from_config
-from df.metric_discriminator import compute_disc_features
+from losses.nomad_loss import get_nomad_loss_from_config
+from losses.metric_gan_discriminator import compute_disc_features
 from df.zimtohrli_loss import get_zimtohrli_loss_from_config
 from libdf import DF
 
