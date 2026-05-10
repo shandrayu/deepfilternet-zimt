@@ -18,7 +18,10 @@ from torch import Tensor
 from torch.nn.utils import spectral_norm
 from typing import Optional
 
-from efficient_kan import KANLinear  # from MetricGAN-KAN repo (add to PYTHONPATH)
+try:
+    from efficient_kan import KANLinear  # from MetricGAN-KAN repo (add to PYTHONPATH)
+except ImportError:
+    KANLinear = None  # optional; only needed when metricgan.discriminator_type uses KAN
 
 
 # ---------------------------------------------------------------------------

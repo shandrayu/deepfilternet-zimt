@@ -15,7 +15,12 @@ try:
     TA_RESAMPLE_SINC = "sinc_interp_hann"
     TA_RESAMPLE_KAISER = "sinc_interp_kaiser"
 except ImportError:
-    from torchaudio.backend.common import AudioMetaData
+    try:
+        from torchaudio.backend.common import AudioMetaData
+    except ImportError:
+        # torchaudio 2.x removed AudioMetaData as a public symbol;
+        # torchaudio.info() still returns the same object, just use Any.
+        from typing import Any as AudioMetaData  # type: ignore[assignment]
 
     TA_RESAMPLE_SINC = "sinc_interpolation"
     TA_RESAMPLE_KAISER = "kaiser_window"

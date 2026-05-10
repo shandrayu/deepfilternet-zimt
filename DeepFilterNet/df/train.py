@@ -54,11 +54,15 @@ audio_ml_home = os.getenv("audio_ml_home")
 audio_ml = os.path.join(audio_ml_home, "audio_ml")
 sys.path.append(audio_ml)
 
-from library.dual_stage.DeepFilterNet.df.scripts.check_hdf5_training_data import (
+from df.scripts.check_hdf5_training_data import (
     check_hdf5_in_config_file,
     validate_hdf5_directory,
 )
-from library.utilities.s3_helper import aws_sync_s3, check_folder_exists, copy_model_to_bucket
+
+# S3 stubs — AWS operations not used in local/VoiceBank training
+def aws_sync_s3(*args, **kwargs): pass
+def check_folder_exists(*args, **kwargs): return False
+def copy_model_to_bucket(*args, **kwargs): pass
 
 should_stop = False
 spot_interrupted = False
@@ -105,9 +109,22 @@ def main():
         default=0.0,
         help="Save mid-epoch checkpoint every N minutes. 0 = disabled.",
     )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Path to config.ini. Overrides the default audio_ml config path.",
+    )
+    parser.add_argument(
+        "--base-dir",
+        type=str,
+        default=None,
+        dest="base_dir_override",
+        help="Model output directory. Overrides the default audio_ml/models/<name> path.",
+    )
     args = parser.parse_args()
 
-    config_file = os.path.join(
+    config_file = args.config if args.config else os.path.join(
         audio_ml,
         "library",
         "dual_stage",
@@ -127,11 +144,14 @@ def main():
         section="train",
     )
 
-    args.base_dir = os.path.join(
-        audio_ml,
-        "models",
-        model_name,
-    )
+    if args.base_dir_override:
+        args.base_dir = args.base_dir_override
+    else:
+        args.base_dir = os.path.join(
+            audio_ml,
+            "models",
+            model_name,
+        )
 
     run_id = os.environ.get("TRAINING_RUN_ID")
     s3_check_path = os.path.join(
@@ -527,8 +547,8 @@ def main():
     label_drr, label_offset, label_rt60 = load_dereverb_targets(config)
 
     dataloader = DataLoader(
-        dataset_dir=data_dir,
-        dataset_config=data_config_filepath,
+        ds_dir=data_dir,
+        ds_config=data_config_filepath,
         sr=p.sr,
         batch_size=bs,
         batch_size_eval=bs_eval,
@@ -540,10 +560,7 @@ def main():
         nb_erb=p.nb_erb,
         nb_spec=p.nb_df,
         norm_alpha=get_norm_alpha(log=False),
-        p_reverb_speech=config("p_reverb_speech", 0.1, float, section="distortion"),
-        p_reverb_noise=config("p_reverb_noise", 0.1, float, section="distortion"),
-        p_reverb_resample=config("p_reverb_resample", 0.1, float, section="distortion"),
-        p_reverb_decay=config("p_reverb_decay", 0.5, float, section="distortion"),
+        p_reverb=config("p_reverb_speech", 0.0, float, section="distortion"),
         p_bw_ext=config("p_bandwidth_ext", 0.0, float, section="distortion"),
         p_clipping=config("p_clipping", 0.0, float, section="distortion"),
         p_zeroing=config("p_zeroing", 0.0, float, section="distortion"),
@@ -558,10 +575,6 @@ def main():
         snrs=config("DATALOADER_SNRS", [-5, 0, 5, 10, 20, 40], Csv(int), section="train"),  # type: ignore
         gains=config("DATALOADER_GAINS", [-6, 0, 6], Csv(int), section="train"),  # type: ignore
         log_level=log_level,
-        label_drr=label_drr,
-        label_offset=label_offset,
-        label_rt60=label_rt60,
-        prevent_clipping=config("prevent_clipping", True, bool, section="train"),
     )
 
     # Batch size scheduling limits the batch size for the first epochs. It will increase the batch
@@ -1492,15 +1505,15 @@ def summary_write(
     def synthesis(x: Tensor) -> Tensor:
         return torch.as_tensor(state.synthesis(make_np(as_complex(x.detach()))))
 
-    torchaudio.save(
-        os.path.join(summary_dir, f"{prefix}_clean_snr{snr}.wav"), synthesis(clean[idx]), p.sr
-    )
-    torchaudio.save(
-        os.path.join(summary_dir, f"{prefix}_noisy_snr{snr}.wav"), synthesis(noisy[idx]), p.sr
-    )
-    torchaudio.save(
-        os.path.join(summary_dir, f"{prefix}_enh_snr{snr}.wav"), synthesis(enh[idx]), p.sr
-    )
+    import soundfile as _sf
+
+    def _save_wav(path: str, x: Tensor, sr: int):
+        arr = x.squeeze().cpu().numpy()
+        _sf.write(path, arr.T if arr.ndim == 2 else arr, sr)
+
+    _save_wav(os.path.join(summary_dir, f"{prefix}_clean_snr{snr}.wav"), synthesis(clean[idx]), p.sr)
+    _save_wav(os.path.join(summary_dir, f"{prefix}_noisy_snr{snr}.wav"), synthesis(noisy[idx]), p.sr)
+    _save_wav(os.path.join(summary_dir, f"{prefix}_enh_snr{snr}.wav"), synthesis(enh[idx]), p.sr)
     np.savetxt(
         os.path.join(summary_dir, f"{prefix}_lsnr_snr{snr}.txt"),
         lsnr[idx].detach().cpu().numpy(),

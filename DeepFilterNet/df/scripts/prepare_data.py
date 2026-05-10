@@ -118,13 +118,14 @@ class PreProcessingDataset(Dataset):
     def read(self, file: str) -> Tensor:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            meta = torchaudio.info(file)
-            if meta.sample_rate != self.sr:
-                # Load as normalized float32 and resample
-                x, sr = torchaudio.load(file, normalize=True)
+            # torchaudio.load/info removed/broken in 2.10 — use soundfile directly
+            import soundfile as sf
+            import numpy as np
+            data_np, sr = sf.read(file, dtype="int16", always_2d=True)
+            x = torch.from_numpy(data_np.T.copy())  # (channels, samples)
+            if sr != self.sr:
+                x = x.float() / 32768.0
                 x = resample(x, sr, new_sr=self.sr, method="kaiser_best")
-            else:
-                x, sr = torchaudio.load(file, normalize=False)
             if self.mono and x.shape[0] > 1:
                 x = x.mean(0, keepdim=True)
             if x.dim() == 1:

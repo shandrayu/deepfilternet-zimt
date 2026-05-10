@@ -16,7 +16,10 @@ import torch
 import torch.nn as nn
 import torchaudio
 
-from nomad_audio import Nomad  # requires: fairseq in venv + /code/nomad/src on PYTHONPATH
+try:
+    from nomad_audio import Nomad  # requires: fairseq in venv + /code/nomad/src on PYTHONPATH
+except ImportError:
+    Nomad = None  # optional; only needed when nomadloss.factor > 0
 
 
 class NomadLossWrapper(nn.Module):
